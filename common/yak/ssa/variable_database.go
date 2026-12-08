@@ -11,7 +11,7 @@ import (
 )
 
 // GetVariableFromDB restores a Variable's use-range offsets from the
-// ir_offsets table. The returned variable has skipPersistOffsets=true to
+// ir_offsets_v2 table. The returned variable has skipPersistOffsets=true to
 // prevent AddRange/persistOffset from re-persisting offsets that already
 // exist in the DB.
 //
