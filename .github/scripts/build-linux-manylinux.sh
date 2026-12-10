@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build yak inside a manylinux2014 container so the binary only needs glibc 2.17+.
+# INLINING_PROFILE selects the tiered-inlining -gcflags profile
+# (on = verified cold-package -l set, off/default = stock Go inlining).
 # CI steps (checkout, setup-go, actions) must run on the host runner, not in the container.
 set -euo pipefail
 
@@ -39,6 +41,7 @@ docker run --rm -i \
   -e YAK_TAG="${YAK_TAG}" \
   -e GIT_HASH="${GIT_HASH}" \
   -e BUILD_TIME="${BUILD_TIME}" \
+  -e INLINING_PROFILE="${INLINING_PROFILE:-}" \
   "${MANYLINUX_IMAGE}" \
   bash -leo pipefail -s <<'EOS'
 source /opt/rh/devtoolset-10/enable
@@ -57,12 +60,22 @@ export GOMODCACHE=/gomodcache
 export GOPATH=/tmp/gopath
 GO_VER_STR="$(go version)"
 args=(go build -trimpath)
+STAMP_INLINING="default"
+if [ -n "${INLINING_PROFILE:-}" ] && [ "${INLINING_PROFILE}" != "off" ] && [ "${INLINING_PROFILE}" != "default" ] && [ "${INLINING_PROFILE}" != "none" ]; then
+  echo "Resolving tiered-inlining flags (profile=${INLINING_PROFILE})"
+  while IFS= read -r flag_line; do
+    if [ -n "${flag_line}" ]; then
+      args+=("${flag_line}")
+    fi
+  done < <(CGO_ENABLED=0 go run ./tools/tiered-inlining --profile="${INLINING_PROFILE}")
+  STAMP_INLINING="${INLINING_PROFILE}"
+fi
 if [ -n "${BUILD_TAGS}" ]; then
   args+=(-tags "${BUILD_TAGS}")
 fi
 # go build keeps only the last occurrence of -ldflags. Pass every linker option
 # together, quoting values with spaces inside the linker argument string.
-args+=(-ldflags "-s -w -X 'main.goVersion=${GO_VER_STR}' -X 'main.gitHash=${GIT_HASH}' -X 'main.buildTime=${BUILD_TIME}' -X 'main.yakVersion=${YAK_TAG}'")
+args+=(-ldflags "-s -w -X 'main.goVersion=${GO_VER_STR}' -X 'main.gitHash=${GIT_HASH}' -X 'main.buildTime=${BUILD_TIME}' -X 'main.yakVersion=${YAK_TAG}' -X 'main.inliningProfile=${STAMP_INLINING}'")
 args+=(-o "./${OUTPUT_BINARY}" -v common/yak/cmd/yak.go)
 echo "Executing: ${args[*]}"
 "${args[@]}"

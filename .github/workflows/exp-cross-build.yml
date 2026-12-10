@@ -23,6 +23,14 @@ on:
         description: "Existing v* release tag to rebuild and publish without moving the tag"
         required: false
         type: string
+      inlining_profile:
+        description: "Tiered-inlining -gcflags profile (on, off)"
+        required: false
+        type: choice
+        options:
+          - on
+          - off
+        default: on
   push:
     tags:
       - "v*"
@@ -34,6 +42,7 @@ on:
       - '.github/scripts/verify-glibc-baseline.sh'
       - 'scripts/build-gzip-embed.sh'
       - 'scripts/generate-compressed-assets.sh'
+      - 'tools/tiered-inlining/**'
 
 # Superseded PR revisions should not keep building and uploading every platform.
 # Tag releases and manually dispatched builds retain independent runs.
@@ -447,7 +456,28 @@ jobs:
           }
           Write-Host "Runner: $env:PROCESSOR_ARCHITECTURE GOOS=$env:GOOS GOARCH=$env:GOARCH CGO_ENABLED=$env:CGO_ENABLED"
           Write-Host "Building ${{ env.OUTPUT_BINARY }} with tags: $env:BUILD_TAGS"
-          go build -trimpath -tags "$env:BUILD_TAGS" -ldflags "-s -w -X 'main.goVersion=$(go version)' -X 'main.gitHash=$(git show -s --format=%H)' -X 'main.buildTime=$(git show -s --format=%cd)' -X 'main.yakVersion=$env:YAK_TAG'" -o "./$env:OUTPUT_BINARY" -v common/yak/cmd/yak.go
+
+          $inliningProfile = "${{ inputs.inlining_profile || 'on' }}"
+          $gcFlags = @()
+          $stampInlining = "default"
+          if ($inliningProfile -and $inliningProfile -ne "off") {
+            Write-Host "Resolving tiered-inlining flags (profile=$inliningProfile)"
+            $prevCgo = $env:CGO_ENABLED
+            $prevGoos = $env:GOOS
+            $prevGoarch = $env:GOARCH
+            $env:CGO_ENABLED = "0"
+            $env:GOOS = (go env GOHOSTOS).Trim()
+            $env:GOARCH = (go env GOHOSTARCH).Trim()
+            $gcFlags = @(go run ./tools/tiered-inlining --profile=$inliningProfile | Where-Object { $_.Trim() -ne "" })
+            if ($LASTEXITCODE -ne 0) { throw "Failed to resolve tiered-inlining flags" }
+            $env:CGO_ENABLED = $prevCgo
+            $env:GOOS = $prevGoos
+            $env:GOARCH = $prevGoarch
+            $stampInlining = $inliningProfile
+          }
+
+          go build -trimpath @gcFlags -tags "$env:BUILD_TAGS" -ldflags "-s -w -X 'main.goVersion=$(go version)' -X 'main.gitHash=$(git show -s --format=%H)' -X 'main.buildTime=$(git show -s --format=%cd)' -X 'main.yakVersion=$env:YAK_TAG' -X 'main.inliningProfile=$stampInlining'" -o "./$env:OUTPUT_BINARY" -v common/yak/cmd/yak.go
+          if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
           Get-ChildItem "./$env:OUTPUT_BINARY"
 
       - name: Build
@@ -479,6 +509,8 @@ jobs:
             exit 1
           fi
 
+          export INLINING_PROFILE="${{ inputs.inlining_profile || 'on' }}"
+
           if [[ "${{ matrix.os }}" == linux-* ]]; then
             bash .github/scripts/build-linux-manylinux.sh \
               "${{ matrix.manylinux_image }}" \
@@ -489,15 +521,25 @@ jobs:
           fi
 
           # macOS matrix on native runners
-          BUILD_CMD="go build"
-          if [ -n "${BUILD_TAGS}" ]; then
-            BUILD_CMD="${BUILD_CMD} -tags ${BUILD_TAGS}"
+          args=(go build -trimpath)
+          STAMP_INLINING="default"
+          if [[ -n "${INLINING_PROFILE:-}" && "${INLINING_PROFILE}" != "off" ]]; then
+            echo "Resolving tiered-inlining flags (profile=${INLINING_PROFILE})"
+            while IFS= read -r flag_line; do
+              if [[ -n "${flag_line}" ]]; then
+                args+=("${flag_line}")
+              fi
+            done < <(CGO_ENABLED=0 GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" go run ./tools/tiered-inlining --profile="${INLINING_PROFILE}")
+            STAMP_INLINING="${INLINING_PROFILE}"
           fi
-          BUILD_CMD="${BUILD_CMD} -ldflags \"-s -w -X 'main.goVersion=$(go version)' -X 'main.gitHash=$(git show -s --format=%H)' -X 'main.buildTime=$(git show -s --format=%cd)' -X 'main.yakVersion=${YAK_TAG}'\""
-          BUILD_CMD="${BUILD_CMD} -o ./${OUTPUT_BINARY} -v common/yak/cmd/yak.go"
-          
-          echo "Executing: ${BUILD_CMD}"
-          eval "${BUILD_CMD}"
+          if [ -n "${BUILD_TAGS}" ]; then
+            args+=(-tags "${BUILD_TAGS}")
+          fi
+          args+=(-ldflags "-s -w -X 'main.goVersion=$(go version)' -X 'main.gitHash=$(git show -s --format=%H)' -X 'main.buildTime=$(git show -s --format=%cd)' -X 'main.yakVersion=${YAK_TAG}' -X 'main.inliningProfile=${STAMP_INLINING}'")
+          args+=(-o "./${OUTPUT_BINARY}" -v common/yak/cmd/yak.go)
+
+          echo "Executing: ${args[*]}"
+          "${args[@]}"
           ls
 
       - name: Verify glibc baseline (Linux, manylinux2014)
@@ -648,6 +690,7 @@ jobs:
       # 2048-bit key and enterprise licenses cannot be shared across engines.
       ee: true
       sign: ${{ matrix.os == 'windows' || matrix.os == 'windows-arm64' }}
+      inlining_profile: ${{ inputs.inlining_profile || 'on' }}
     secrets: inherit
 
   upload_slim_binaries_to_oss:
